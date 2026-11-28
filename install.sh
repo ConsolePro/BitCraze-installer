@@ -464,12 +464,14 @@ registry_login() {
 # shellcheck disable=SC2016
 render_nginx() {
     local webhook_domain api_domain admin_domain docs_domain domain target mode=${1:-https}
-    local proxy_mode webroot cert_root shop_upstream support_upstream admin_upstream admin_port
+    local proxy_mode webroot cert_root shop_upstream support_upstream admin_upstream admin_port access_log_path
     proxy_mode=$(env_get PROXY_MODE); proxy_mode=${proxy_mode:-host}
     webroot=/var/www/letsencrypt; cert_root=/etc/letsencrypt
+    access_log_path=/var/log/nginx/bitcraze-access.log
     shop_upstream=127.0.0.1; support_upstream=127.0.0.1; admin_upstream=127.0.0.1; admin_port=8083
     if [[ $proxy_mode == docker ]]; then
-        webroot=/var/www/bitcraze-letsencrypt; cert_root=/etc/letsencrypt-bitcraze
+        webroot=/etc/nginx/conf.d/bitcraze-www; cert_root=/etc/nginx/conf.d/bitcraze-tls
+        access_log_path=/dev/stdout
         shop_upstream='$bitcraze_backend'; support_upstream='$bitcraze_support'; admin_upstream='$bitcraze_admin'; admin_port=8080
     fi
     webhook_domain=$(env_get INSTALL_WEBHOOK_DOMAIN)
@@ -486,7 +488,7 @@ log_format bitcraze_privacy '\$remote_addr [\$time_local] "\$request_method \$ur
 server {
     listen 80;
     server_name $webhook_domain $api_domain $admin_domain $docs_domain;
-    access_log /var/log/nginx/bitcraze-access.log bitcraze_privacy;
+    access_log $access_log_path bitcraze_privacy;
     location /.well-known/acme-challenge/ { root $webroot; }
 NGINX
     if [[ $mode == http ]]; then
@@ -507,7 +509,7 @@ server {
     server_tokens off;
     add_header Strict-Transport-Security "max-age=31536000" always;
     add_header X-Content-Type-Options nosniff always;
-    access_log /var/log/nginx/bitcraze-access.log bitcraze_privacy;
+    access_log $access_log_path bitcraze_privacy;
     client_max_body_size 8m;
     client_body_timeout 10s;
     proxy_read_timeout 75s;
@@ -560,10 +562,10 @@ prepare_container_proxy() {
     [[ $container =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || fail 'Некорректный PROXY_CONTAINER.'
     install -m 755 -d "$INSTALL_DIR/proxy/conf.d" "$INSTALL_DIR/proxy/www"
     install -m 700 -d "$INSTALL_DIR/proxy/letsencrypt" "$INSTALL_DIR/proxy/certbot-work" "$INSTALL_DIR/proxy/certbot-logs"
-    printf '# Managed by BitCraze installer\ninclude /etc/nginx/bitcraze/*.conf;\n' > "$INSTALL_DIR/proxy/entrypoint.conf"
+    printf '# Managed by BitCraze installer\ninclude /etc/nginx/conf.d/bitcraze-conf/*.conf;\n' > "$INSTALL_DIR/proxy/entrypoint.conf"
     chmod 644 "$INSTALL_DIR/proxy/entrypoint.conf"
     python3 - "$INSTALL_DIR" "$container" <<'PY'
-import json, os, pathlib, re, subprocess, sys
+import json, os, pathlib, re, shutil, subprocess, sys, tempfile
 import yaml
 root=pathlib.Path(sys.argv[1]); container=sys.argv[2]
 def inspect(template):
@@ -601,12 +603,22 @@ if not isinstance(data,dict): raise SystemExit('Compose override must be a mappi
 managed=data.setdefault('services',{}).setdefault(service,{})
 new_mounts={
     '/etc/nginx/conf.d/bitcraze.conf':str(root/'proxy/entrypoint.conf'),
-    '/etc/nginx/bitcraze':str(root/'proxy/conf.d'),
-    '/etc/letsencrypt-bitcraze':str(root/'proxy/letsencrypt'),
-    '/var/www/bitcraze-letsencrypt':str(root/'proxy/www'),
+    '/etc/nginx/conf.d/bitcraze-conf':str(root/'proxy/conf.d'),
+    '/etc/nginx/conf.d/bitcraze-tls':str(root/'proxy/letsencrypt'),
+    '/etc/nginx/conf.d/bitcraze-www':str(root/'proxy/www'),
 }
 volumes=managed.setdefault('volumes',[])
 if not isinstance(volumes,list): raise SystemExit('Unsupported Nginx volume definition')
+legacy_mounts={'/etc/nginx/bitcraze':root/'proxy/conf.d',
+               '/etc/letsencrypt-bitcraze':root/'proxy/letsencrypt',
+               '/var/www/bitcraze-letsencrypt':root/'proxy/www'}
+def mount_parts(value):
+    if isinstance(value,dict): return value.get('target'),value.get('source')
+    parts=value.split(':')
+    return parts[-2 if parts[-1] in {'ro','rw'} else -1],parts[0]
+def owned_legacy(target,source):
+    return target in legacy_mounts and source and pathlib.Path(source).resolve()==legacy_mounts[target].resolve()
+volumes[:]=[v for v in volumes if not owned_legacy(*mount_parts(v))]
 for target,source in new_mounts.items():
     for old in volumes:
         old_target=old.get('target') if isinstance(old,dict) else old.split(':')[-2 if old.endswith((':ro',':rw')) else -1]
@@ -615,6 +627,38 @@ for target,source in new_mounts.items():
             if old_source!=source: raise SystemExit('A managed mount target is already used by another configuration')
             break
     else: volumes.append({'type':'bind','source':source,'target':target,'read_only':True})
+# OCI cannot create a new mountpoint underneath a read-only parent. Prepare all
+# child targets on the host side of the existing bind; never make it writable.
+config_dir=pathlib.PurePosixPath('/etc/nginx/conf.d')
+mounts=inspect('{{json .Mounts}}') or []
+parents=[m for m in mounts if pathlib.PurePosixPath(m['Destination'])==config_dir
+         or pathlib.PurePosixPath(m['Destination']) in config_dir.parents]
+parent=max(parents,key=lambda m:len(m['Destination'])) if parents else None
+snapshot=pathlib.Path(tempfile.mkdtemp(prefix='original-conf.d-',dir=root/'proxy'))
+copied=subprocess.run(['docker','cp',container+':/etc/nginx/conf.d/.',str(snapshot)],capture_output=True,text=True)
+if copied.returncode: raise SystemExit('Cannot back up the running Nginx configuration directory; proxy unchanged')
+if parent:
+    if parent['Type']!='bind': raise SystemExit('Automatic config mounting requires a bind-mounted conf.d directory or image directory')
+    host_config=pathlib.Path(parent['Source']).joinpath(*config_dir.relative_to(pathlib.PurePosixPath(parent['Destination'])).parts)
+    if not host_config.is_dir(): raise SystemExit('Nginx config bind source is not accessible on this host')
+else:
+    # With a read-only image root, mount the already existing conf.d directory
+    # itself. Copy image defaults so original server blocks remain available.
+    host_config=pathlib.Path(tempfile.mkdtemp(prefix='mounted-conf.d-',dir=root/'proxy'))
+    shutil.copytree(snapshot,host_config,dirs_exist_ok=True,symlinks=True)
+    host_config.chmod(0o755)
+    volumes.append({'type':'bind','source':str(host_config),'target':str(config_dir),'read_only':True})
+entrypoint=host_config/'bitcraze.conf'
+if entrypoint.is_symlink() or (entrypoint.exists() and not entrypoint.read_text().startswith('# Managed by BitCraze installer\n')):
+    raise SystemExit('Existing bitcraze.conf belongs to another configuration; proxy unchanged')
+for name in ('bitcraze-conf','bitcraze-tls','bitcraze-www'):
+    target=host_config/name
+    marker=target/'.bitcraze-installer-owned'
+    if target.is_symlink() or (target.exists() and (not target.is_dir() or (any(target.iterdir()) and not marker.is_file()))):
+        raise SystemExit('Existing managed directory name is already used; proxy unchanged')
+    target.mkdir(exist_ok=True); target.chmod(0o755)
+    marker.write_text('BitCraze installer mountpoint\n')
+entrypoint.write_text((root/'proxy/entrypoint.conf').read_text()); entrypoint.chmod(0o644)
 networks=managed.setdefault('networks',{})
 if isinstance(networks,list): networks=managed['networks']={name:{} for name in networks}
 if not isinstance(networks,dict): raise SystemExit('Unsupported Nginx network definition')
@@ -634,6 +678,7 @@ backup.write_bytes(previous); backup.chmod(0o600)
 metadata={'project':project,'service':service,'workdir':str(workdir),'container':container,
           'files':[str(p) for p in files if p.resolve()!=override.resolve()],
           'override':str(override),'override_existed':existed,
+          'original_config_snapshot':str(snapshot),'config_mountpoint_host_dir':str(host_config),
           'env_files':[p for p in labels.get('com.docker.compose.project.environment_file','').split(',') if p]}
 if not all(pathlib.Path(p).is_file() for p in metadata['env_files']): raise SystemExit('Original proxy environment file is unavailable')
 mode=(override.stat().st_mode & 0o777) if existed else 0o644
@@ -665,7 +710,8 @@ for name,settings in before.get('services',{}).items():
         continue
     for key,value in settings.items():
         if key in {'ports','volumes'}:
-            if any(entry not in new.get(key,[]) for entry in value): raise SystemExit('Proxy merge would replace an existing port/mount; original override unchanged')
+            if any(entry not in new.get(key,[]) and not (key=='volumes' and owned_legacy(entry.get('target'),entry.get('source'))) for entry in value):
+                raise SystemExit('Proxy merge would replace an existing port/mount; original override unchanged')
         elif key=='networks':
             if any(n not in new.get(key,{}) or network_options(new[key][n])!=network_options(v) for n,v in value.items()):
                 raise SystemExit('Proxy merge would change an existing network; original override unchanged')
