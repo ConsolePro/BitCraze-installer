@@ -97,6 +97,35 @@ URL прокси вводится скрыто. Логин/пароль со с�
 
 ## Управление
 
+### Telegram polling в production (с 1.0.0-rc.2)
+
+Основной бот поддерживает `TELEGRAM_UPDATES_MODE=auto|polling|webhook`.
+`auto` сохраняет прежнее поведение: webhook в production, polling в development.
+Для поддержки транспорт задаётся отдельно: `SUPPORT_BOT_MODE=polling|webhook`.
+При переключении `BOT_MODE` остаётся `production`: требования HTTPS, TOTP и
+остальные проверки безопасности не ослабляются. API, админка, документы,
+healthchecks и webhook платёжных систем/панели продолжают работать.
+
+На установленном сервере сначала скачайте актуальный установщик и обновите
+образы (на вопрос о версии укажите `1.0.0-rc.2`):
+
+```bash
+curl -fL https://raw.githubusercontent.com/ConsolePro/BitCraze-installer/main/install.sh -o /tmp/bitcraze-install.sh
+sudo bash /tmp/bitcraze-install.sh update
+sudo bitcraze telegram-mode polling
+```
+
+Команда проверяет поддержку режима в образе до изменения настроек, делает
+backup, записывает оба параметра транспорта в `.env` и пересоздаёт ботов и админку.
+Webhook Telegram удаляются с `drop_pending_updates=False`: очередь не очищается.
+Боты получают обновления исходящими запросами через `TELEGRAM_PROXY_URL`.
+Оставьте единственный экземпляр каждого бота с его токеном.
+Проверьте `/start` в обоих ботах и `sudo bitcraze logs`.
+Для возврата: `sudo bitcraze telegram-mode webhook`.
+
+Polling решает только получение обновлений от Telegram. Доставка webhook
+от Remnawave и платёжных систем по-прежнему требует доступного HTTP-маршрута.
+
 ```bash
 sudo bitcraze status       # состояние контейнеров
 sudo bitcraze logs         # логи приложений; Ctrl+C завершает просмотр

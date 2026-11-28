@@ -7,7 +7,7 @@ umask 077
 INSTALL_DIR=${BITCRAZE_DIR:-/opt/bitcraze}
 PROJECT=bitcraze
 NGINX_CONF=/etc/nginx/conf.d/bitcraze.conf
-DEFAULT_VERSION="1.0.0-rc.1"
+DEFAULT_VERSION="1.0.0-rc.2"
 
 fail() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
 say() { printf '\n%s\n' "$*"; }
@@ -958,6 +958,22 @@ update_project() {
     say 'Обновление завершено. Проверьте меню, вход и оплату.'
 }
 
+telegram_mode() {
+    local mode=${1:-}
+    [[ $mode == polling || $mode == webhook ]] || fail 'Usage: bitcraze telegram-mode polling|webhook'
+    [[ $(env_get BOT_MODE) == production ]] || fail 'This command requires BOT_MODE=production.'
+    # Reject old application images before changing settings or stopping services.
+    dc run --rm --no-deps -T bitcraze-shop python -c \
+      'from config.settings import Settings; assert "TELEGRAM_UPDATES_MODE" in Settings.model_fields, "Update to 1.0.0-rc.2 or newer first"'
+    backup
+    env_set TELEGRAM_UPDATES_MODE "$mode"
+    env_set SUPPORT_BOT_MODE "$mode"
+    dc up -d --no-deps --force-recreate --wait --wait-timeout 240 bitcraze-shop support-bot
+    # Refresh the admin proxy upstream after backend recreation.
+    dc up -d --no-deps --force-recreate --wait --wait-timeout 120 admin
+    say "Telegram transport: $mode. BOT_MODE=production. Pending updates are preserved."
+}
+
 main() {
     require_root
     install -m 700 -d "$INSTALL_DIR"
@@ -979,6 +995,7 @@ main() {
         backup) backup ;;
         login) registry_login ;;
         renew-certificates) renew_certificates ;;
+        telegram-mode) telegram_mode "${2:-}" ;;
         *) fail 'Команды: install, update, start, stop, status, logs, backup, login, renew-certificates.' ;;
     esac
 }
