@@ -8,8 +8,11 @@
 
 1. Сохраните текущий код в приватном `ConsolePro/BitCraze`, включая
    `.github/workflows/images.yml`. Не добавляйте `.env`, `.backups` и дампы.
-2. Запустите workflow **Private Docker images** с новой версией, например `1.0.0`,
-   либо отправьте tag `v1.0.0`. Он соберёт backend и админку для amd64/arm64.
+2. Задайте общую версию: `python -m scripts.release_version set 1.0.0-rc.1`.
+   Скрипт синхронизирует `VERSION`, версии frontend и значение установщика.
+   Закоммитьте изменения, запустите workflow **Private Docker images** либо
+   отправьте tag `v1.0.0-rc.1`. Версия тега обязана совпадать с `VERSION`.
+   Workflow соберёт backend и админку для amd64/arm64.
 3. Дождитесь успешной сборки **обоих** образов. В GitHub Packages убедитесь,
    что `bitcraze-bot` и `bitcraze-admin` имеют видимость **Private**. Не меняйте
    видимость пакетов на Public. Уже существующие публичные packages workflow
@@ -23,6 +26,10 @@
 тегом не даёт воспроизводимого обновления. Токен публикации в настройках Actions
 создавать не нужно: используется встроенный `GITHUB_TOKEN` с `packages:write`.
 Правила доступа: [GitHub Container Registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry).
+
+После приёмки `1.0.0-rc.1` стабильный выпуск получает номер `1.0.0`.
+Даты остаются датами сборок, а не номерами версий. Префикс `v` используется
+в Git-тегах; Docker-теги имеют вид `1.0.0-rc.1`.
 
 ## Установка
 
@@ -38,13 +45,29 @@ sudo bash /tmp/bitcraze-install.sh
 
 До запуска направьте четыре домена на IP сервера: `webhook`, `api`, `admin`,
 `doc`. DNS должен вести напрямую на этот сервер; порты 80/443 открыты.
-На сервере с системным Nginx существующие сайты сохраняются; добавляется
-только `/etc/nginx/conf.d/bitcraze.conf`. Если порты занимает другой proxy
-(например, Nginx в Docker), установщик остановится и не будет его выключать.
-Также нужны свободные loopback-порты 8080, 8082, 8083 и сеть `172.30.74.0/24`.
+Для Nginx в Docker выберите `docker` и укажите контейнер (обычно
+`remnawave-nginx`). Установщик проверит метки Compose, сохранит предыдущий
+override и дополнит стандартный `compose.override.yaml`/`docker-compose.override.yml`.
+Добавятся только собственные mounts, порт 80 при его отсутствии и сеть
+`bitcraze_ingress`. Прочие сайты, сети, сертификаты и настройки сохраняются.
+Первое подключение требует краткого пересоздания только Nginx, без зависимостей;
+при ошибке предыдущий override восстанавливается. Последующие правки применяются reload.
+Поддерживается стандартный образ Nginx с root master и include `/etc/nginx/conf.d/*.conf`.
+
+Для системного Nginx выберите `host`: добавится `/etc/nginx/conf.d/bitcraze.conf`.
+Для других proxy автоматическая настройка не предусмотрена. Нужны свободные
+loopback-порты 8080, 8082, 8083 и подсети `172.30.74.0/24`, `172.30.75.0/24`.
+Требуется Docker Compose plugin версии 2.33.1 или новее.
+
+Backend и поддержка обращаются к панели по существующей Docker bridge-сети:
+`PANEL_DOCKER_NETWORK`, `PANEL_CONTAINER`, `PANEL_API_URL=http://remnawave:3000/api`.
+Сеть выбирается из сетей указанного контейнера и проверяется. Слово `external`
+в Compose означает существующую сеть другого проекта, а не выход в Интернет.
+База и Redis в сеть панели не подключаются. Для Nginx используется отдельная
+сеть ingress; в API доверяются точные адреса proxy, без широких CIDR.
 
 Скрипт запросит домены, email для Let's Encrypt, версию образов, два токена
-Telegram, ID владельца, URL/API-ключ Remnawave и доступ к GHCR. YooKassa
+Telegram, ID владельца, контейнер/сеть/API-ключ Remnawave и доступ к GHCR. YooKassa
 настраивается по желанию. Остальные способы оплаты и Mini App изначально выключены.
 Платёжные реквизиты и остальные настройки можно добавить в `.env` позднее.
 
@@ -83,3 +106,11 @@ sudo bitcraze update       # запросить версию, скачать, ba
 `pg_restore --exit-on-error --no-owner --no-privileges`, используя роль приложения.
 Не восстанавливайте старую базу поверх действующей без остановки записи и
 сверки оплат. Никогда не используйте `docker compose down -v` для обновления.
+
+Для Docker Nginx сертификаты хранятся в `/opt/bitcraze/proxy/letsencrypt`;
+продление настроено через `/etc/cron.d/bitcraze-certbot`. В режиме host
+используется стандартный timer Certbot. Каталог `proxy/` включён в backup.
+
+Корневой `docker-compose.yml` повторяет production-шаблон установщика.
+Для работы из исходников используйте `docker-compose.local.yml`: он собирает
+код на компьютере, Mini App и Adminer включаются профилями `miniapp` и `tools`.
