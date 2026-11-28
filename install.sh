@@ -249,18 +249,23 @@ install_dependencies() {
     docker compose version --short | python3 -c 'import re,sys; m=re.search(r"(\d+)\.(\d+)\.(\d+)",sys.stdin.read()); sys.exit(0 if m and tuple(map(int,m.groups())) >= (2,33,1) else "Update Docker Compose plugin to 2.33.1 or newer")'
 }
 
-telegram_username() {
+valid_bot_token() {
+    [[ $1 =~ ^[1-9][0-9]*:[a-zA-Z0-9_-]+$ ]]
+}
+
+validate_proxy_url() {
     printf '%s' "$1" | python3 -c '
-import json, sys, urllib.request
+import sys, urllib.parse
+value=sys.stdin.read()
 try:
-    token = sys.stdin.read()
-    with urllib.request.urlopen("https://api.telegram.org/bot" + token + "/getMe", timeout=20) as response:
-        data = json.load(response)
-    if not data.get("ok") or not data["result"].get("is_bot"):
-        raise ValueError()
-    print(data["result"]["username"])
-except Exception:
-    raise SystemExit("Не удалось проверить токен через Telegram getMe")'
+    p=urllib.parse.urlsplit(value)
+    valid=(p.scheme in {"http","socks4","socks5"} and p.hostname and p.port is not None
+           and 1 <= p.port <= 65535 and p.path in {"","/"} and not p.query and not p.fragment
+           and not any(c.isspace() or ord(c)<32 for c in value))
+except ValueError:
+    valid=False
+if not valid:
+    raise SystemExit("Proxy URL must be http://host:port or socks5://user:password@host:port")'
 }
 
 validate_panel_url() {
@@ -314,6 +319,7 @@ collect_settings() {
     local base webhook_domain api_domain admin_domain docs_domain email namespace version
     local main_token support_token main_username support_username admin_id panel_container panel_network panel_url panel_key enable_yoo
     local proxy_mode proxy_container
+    local use_telegram_proxy telegram_proxy=''
     ask base 'Основной домен, например example.com'
     valid_domain "$base" || fail 'Введите доменное имя без https:// и пути.'
     ask webhook_domain 'Домен webhook' "webhook.$base"
@@ -332,10 +338,20 @@ collect_settings() {
     ask version 'Версия образов, без v' "$DEFAULT_VERSION"
     valid_version "$version" || fail 'Нужен конкретный тег образа, не latest.'
     ask_secret main_token 'Токен основного Telegram-бота'
+    valid_bot_token "$main_token" || fail 'Некорректный формат токена основного бота; скопируйте токен из BotFather.'
     ask_secret support_token 'Токен отдельного бота поддержки'
+    valid_bot_token "$support_token" || fail 'Некорректный формат токена поддержки; скопируйте токен из BotFather.'
     [[ $main_token != "$support_token" ]] || fail 'Нужны два разных Telegram-бота.'
-    main_username=$(telegram_username "$main_token") || fail 'Проверьте токен основного бота.'
-    support_username=$(telegram_username "$support_token") || fail 'Проверьте токен поддержки.'
+    ask use_telegram_proxy 'Использовать прокси для Telegram? y/n' y
+    [[ $use_telegram_proxy == y || $use_telegram_proxy == n ]] || fail 'Введите y или n.'
+    if [[ $use_telegram_proxy == y ]]; then
+        ask_secret telegram_proxy 'URL прокси для обоих ботов (socks5://user:password@host:port или http://host:port)'
+        validate_proxy_url "$telegram_proxy"
+    fi
+    ask main_username 'Username основного бота, например @bitcraze_bot'
+    ask support_username 'Username бота поддержки, например @bitcraze_support_bot'
+    main_username=${main_username#@}; support_username=${support_username#@}
+    [[ $main_username =~ ^[a-zA-Z0-9_]{5,32}$ && $support_username =~ ^[a-zA-Z0-9_]{5,32}$ ]] || fail 'Username бота должен содержать 5–32 латинских буквы, цифры или подчёркивания.'
     ask admin_id 'Telegram ID администратора'
     [[ $admin_id =~ ^[1-9][0-9]{0,15}$ ]] || fail 'Нужен числовой Telegram ID.'
     ask_panel_settings
@@ -368,6 +384,7 @@ collect_settings() {
     env_set REDIS_IMAGE 'redis:7.4-alpine'
     env_set BOT_MODE production
     env_set BOT_TOKEN "$main_token"
+    env_set TELEGRAM_PROXY_URL "$telegram_proxy"
     env_set MAIN_BOT_USERNAME "$main_username"
     env_set ADMIN_IDS "$admin_id"
     env_set ADMIN_WEB_USER_ID "$admin_id"
@@ -430,7 +447,7 @@ collect_settings() {
     if [[ ! -s $INSTALL_DIR/secrets/postgres-admin ]]; then secret > "$INSTALL_DIR/secrets/postgres-admin"; fi
     chmod 600 "$INSTALL_DIR/secrets/postgres-admin"
     mv -- "$ENV_FILE" "$INSTALL_DIR/.env"
-    unset main_token support_token panel_key yoo_key
+    unset main_token support_token panel_key yoo_key telegram_proxy
 }
 
 registry_login() {
