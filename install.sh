@@ -7,11 +7,12 @@ umask 077
 INSTALL_DIR=${BITCRAZE_DIR:-/opt/bitcraze}
 PROJECT=bitcraze
 NGINX_CONF=/etc/nginx/conf.d/bitcraze.conf
-DEFAULT_VERSION="1.0.0-rc.2"
+DEFAULT_VERSION="1.0.6"
 
 fail() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
 say() { printf '\n%s\n' "$*"; }
 secret() { openssl rand -hex 64; }
+payment_key() { python3 -c 'import base64,secrets,sys; sys.stdout.write(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())'; }
 dc() { docker --config "$INSTALL_DIR/.docker" compose --project-name "$PROJECT" --project-directory "$INSTALL_DIR" --env-file "$INSTALL_DIR/.env" -f "$INSTALL_DIR/compose.yml" "$@"; }
 
 require_root() {
@@ -408,6 +409,7 @@ collect_settings() {
     env_set REDIS_DB 0
     env_set REDIS_PASSWORD "$(secret)"
     env_set TELEGRAM_WEBHOOK_SECRET "$(secret)"
+    env_set PAYMENT_SETTINGS_ENCRYPTION_KEY "$(payment_key)"
     env_set SUPPORT_WEBHOOK_SECRET "$(secret)"
     env_set PANEL_WEBHOOK_SECRET "$(secret)"
     env_set PANEL_API_URL "$panel_url"
@@ -533,10 +535,16 @@ NGINX
                     if [[ $path == support ]]; then port=8082; upstream=$support_upstream; fi
                     printf '    location = /%s { limit_except POST { deny all; } proxy_pass http://%s:%s; }\n' "$path" "$upstream" "$port" >> "$target"
                 done
+                printf '    location = /duckgo { limit_except GET POST { deny all; } proxy_pass http://%s:8080; }\n' "$shop_upstream" >> "$target"
+                printf '    location = /duckgo/success { limit_except GET { deny all; } proxy_pass http://%s:8080; }\n' "$shop_upstream" >> "$target"
+                printf '    location = /duckgo/fail { limit_except GET { deny all; } proxy_pass http://%s:8080; }\n' "$shop_upstream" >> "$target"
                 printf '    location / { return 404; }\n' >> "$target"
                 ;;
             "$api_domain") printf '    location /api/ { proxy_pass http://%s:8080; }\n    location / { return 404; }\n' "$shop_upstream" >> "$target" ;;
-            "$docs_domain") printf '    location /pages/ { limit_except GET { deny all; } proxy_pass http://%s:8080; }\n    location / { return 404; }\n' "$shop_upstream" >> "$target" ;;
+            "$docs_domain")
+                printf '    location = / { limit_except GET { deny all; } proxy_pass http://%s:8080; }\n' "$shop_upstream" >> "$target"
+                printf '    location = /pages { return 308 /pages/; }\n    location /pages/ { limit_except GET { deny all; } proxy_pass http://%s:8080; }\n    location / { return 404; }\n' "$shop_upstream" >> "$target"
+                ;;
             "$admin_domain")
                 printf '    location / {\n        proxy_pass http://%s:%s;\n' "$admin_upstream" "$admin_port" >> "$target"
                 cat >> "$target" <<'NGINX'
@@ -939,6 +947,7 @@ update_project() {
     fi
     # Older installers only supported host nginx; preserve that setup during upgrade.
     [[ -n $(env_get PROXY_MODE) ]] || env_set PROXY_MODE host
+    [[ -n $(env_get PAYMENT_SETTINGS_ENCRYPTION_KEY) ]] || env_set PAYMENT_SETTINGS_ENCRYPTION_KEY "$(payment_key)"
     env_set BOT_IMAGE "$namespace/bitcraze-bot:$version"
     env_set ADMIN_IMAGE "$namespace/bitcraze-admin:$version"
     env_set IMAGE_VERSION "$version"
@@ -951,6 +960,9 @@ update_project() {
     fi
     dc up -d --no-deps --force-recreate --wait --wait-timeout 240 bitcraze-shop support-bot
     dc up -d --no-deps --force-recreate --wait --wait-timeout 120 admin
+    # Apply updated document routes after the new backend is healthy.
+    render_nginx https
+    apply_nginx
     local script
     script=$(readlink -f -- "${BASH_SOURCE[0]}")
     [[ $script == "$INSTALL_DIR/install.sh" ]] || install -m 700 "$script" "$INSTALL_DIR/install.sh"
