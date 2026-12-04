@@ -7,7 +7,7 @@ umask 077
 INSTALL_DIR=${BITCRAZE_DIR:-/opt/bitcraze}
 PROJECT=bitcraze
 NGINX_CONF=/etc/nginx/conf.d/bitcraze.conf
-DEFAULT_VERSION="1.0.6"
+DEFAULT_VERSION="1.0.7"
 
 fail() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
 say() { printf '\n%s\n' "$*"; }
@@ -434,7 +434,6 @@ collect_settings() {
     env_set YOOKASSA_AUTOPAYMENTS_ENABLED False
     env_set STARS_ENABLED False
     env_set CRYPTOPAY_ENABLED False
-    env_set PLATEGA_ENABLED False
     env_set LOG_STORE_MESSAGE_CONTENT False
     env_set LOG_STORE_RAW_UPDATES False
     env_set INSTALL_WEBHOOK_DOMAIN "$webhook_domain"
@@ -530,14 +529,11 @@ NGINX
         case "$domain" in
             "$webhook_domain")
                 local path port
-                for path in telegram support panel yookassa cryptopay platega; do
+                for path in telegram support panel yookassa cryptopay; do
                     port=8080; local upstream=$shop_upstream
                     if [[ $path == support ]]; then port=8082; upstream=$support_upstream; fi
                     printf '    location = /%s { limit_except POST { deny all; } proxy_pass http://%s:%s; }\n' "$path" "$upstream" "$port" >> "$target"
                 done
-                printf '    location = /duckgo { limit_except GET POST { deny all; } proxy_pass http://%s:8080; }\n' "$shop_upstream" >> "$target"
-                printf '    location = /duckgo/success { limit_except GET { deny all; } proxy_pass http://%s:8080; }\n' "$shop_upstream" >> "$target"
-                printf '    location = /duckgo/fail { limit_except GET { deny all; } proxy_pass http://%s:8080; }\n' "$shop_upstream" >> "$target"
                 printf '    location / { return 404; }\n' >> "$target"
                 ;;
             "$api_domain") printf '    location /api/ { proxy_pass http://%s:8080; }\n    location / { return 404; }\n' "$shop_upstream" >> "$target" ;;
