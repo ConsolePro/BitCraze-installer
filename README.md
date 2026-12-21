@@ -4,15 +4,15 @@
 все серверные шаблоны и может распространяться публично без исходников приложения.
 Он скачивает готовые приватные образы и не выполняет `git clone` на сервере.
 
-## Текущий выпуск v1.0.11
+## Текущий выпуск v1.0.12
 
-Состояния платежей и возвратов ЮKassa обновляются по вебхукам и при ручной сверке.
-Фоновые запросы убраны. В админке можно сверить чек завершённого возврата.
+Telegram-боты используют 215 иконок из адаптивного набора BitCraze Mono White.
+На сервере с установщиком `1.0.11` выполните `sudo bitcraze update` и укажите `1.0.12`.
 
-На сервере с предыдущим установщиком скачайте новый скрипт и укажите `1.0.11`:
+Для перехода с более раннего установщика скачайте скрипт выпуска и укажите `1.0.12`:
 
 ```bash
-curl -fL https://raw.githubusercontent.com/ConsolePro/BitCraze-installer/v1.0.11/install.sh -o /tmp/bitcraze-install.sh
+curl -fL https://raw.githubusercontent.com/ConsolePro/BitCraze-installer/v1.0.12/install.sh -o /tmp/bitcraze-install.sh
 sudo bash /tmp/bitcraze-install.sh update
 ```
 

@@ -7,7 +7,7 @@ umask 077
 INSTALL_DIR=${BITCRAZE_DIR:-/opt/bitcraze}
 PROJECT=bitcraze
 NGINX_CONF=/etc/nginx/conf.d/bitcraze.conf
-DEFAULT_VERSION="1.0.11"
+DEFAULT_VERSION="1.0.12"
 
 fail() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
 say() { printf '\n%s\n' "$*"; }
