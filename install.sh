@@ -7,13 +7,22 @@ umask 077
 INSTALL_DIR=${BITCRAZE_DIR:-/opt/bitcraze}
 PROJECT=bitcraze
 NGINX_CONF=/etc/nginx/conf.d/bitcraze.conf
-DEFAULT_VERSION="1.0.10"
+DEFAULT_VERSION="1.0.11"
 
 fail() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
 say() { printf '\n%s\n' "$*"; }
 secret() { openssl rand -hex 64; }
 payment_key() { python3 -c 'import base64,secrets,sys; sys.stdout.write(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())'; }
-dc() { docker --config "$INSTALL_DIR/.docker" compose --project-name "$PROJECT" --project-directory "$INSTALL_DIR" --env-file "$INSTALL_DIR/.env" -f "$INSTALL_DIR/compose.yml" "$@"; }
+dc() {
+    local -a compose=(docker --config "$INSTALL_DIR/.docker" compose --project-name "$PROJECT"
+        --project-directory "$INSTALL_DIR" --env-file "$INSTALL_DIR/.env" -f "$INSTALL_DIR/compose.yml")
+    if [[ ${1:-} == run ]]; then
+        # One-off migration and diagnostic containers need their own address.
+        BITCRAZE_SHOP_IP= "${compose[@]}" "$@"
+    else
+        "${compose[@]}" "$@"
+    fi
+}
 
 require_root() {
     [[ $EUID == 0 ]] || fail 'Запустите через sudo bash install.sh или sudo bitcraze.'
@@ -118,7 +127,7 @@ services:
   bitcraze-shop:
     <<: *app
     networks:
-      service: {gw_priority: 1}
+      service: {gw_priority: 1, ipv4_address: '${BITCRAZE_SHOP_IP-172.30.74.11}'}
       panel: {}
       ingress: {aliases: [bitcraze-backend]}
     ports: ["127.0.0.1:8080:8080"]
@@ -922,6 +931,28 @@ install_project() {
     say 'Mini App выключен. Настройте тарифы/сквады и проверьте оплату перед продажами.'
 }
 
+preserve_shop_address() {
+    [[ -z $(env_get BITCRAZE_SHOP_IP) ]] || return 0
+    local container address
+    container=$(dc ps -q bitcraze-shop)
+    if [[ -z $container ]]; then
+        [[ -z $(dc ps -q admin) ]] || fail 'Запустите прежний контейнер основного бота, чтобы сохранить адрес для работающей админки.'
+        return 0
+    fi
+    address=$(docker inspect --type container --format \
+      '{{with index .NetworkSettings.Networks "bitcraze_service"}}{{.IPAddress}}{{end}}' "$container")
+    [[ $address =~ ^172\.30\.74\.([1-9][0-9]{0,2})$ ]] && \
+        (( BASH_REMATCH[1] > 1 && BASH_REMATCH[1] < 255 && BASH_REMATCH[1] != 10 )) || \
+        fail 'Не удалось определить адрес основного бота во внутренней сети BitCraze.'
+    env_set BITCRAZE_SHOP_IP "$address"
+}
+
+recreate_bots() {
+    # Reserve the shop's existing address before another container gets a dynamic address.
+    dc up -d --no-deps --force-recreate --wait --wait-timeout 240 bitcraze-shop
+    dc up -d --no-deps --force-recreate --wait --wait-timeout 240 support-bot
+}
+
 update_project() {
     local version namespace old_version
     local panel_container panel_network panel_url
@@ -932,9 +963,9 @@ update_project() {
     [[ $version != "$old_version" ]] || fail 'Эта версия уже настроена; используйте новый тег.'
     # Fetch images before changing any running service or settings.
     docker --config "$INSTALL_DIR/.docker" pull "$namespace/bitcraze-bot:$version"
-    docker --config "$INSTALL_DIR/.docker" pull "$namespace/bitcraze-admin:$version"
     backup
     cp -- "$INSTALL_DIR/.env" "$INSTALL_DIR/.env.previous"
+    preserve_shop_address
     if [[ -z $(env_get PANEL_DOCKER_NETWORK) ]]; then
         ask_panel_settings
         env_set PANEL_CONTAINER "$panel_container"
@@ -945,7 +976,6 @@ update_project() {
     [[ -n $(env_get PROXY_MODE) ]] || env_set PROXY_MODE host
     [[ -n $(env_get PAYMENT_SETTINGS_ENCRYPTION_KEY) ]] || env_set PAYMENT_SETTINGS_ENCRYPTION_KEY "$(payment_key)"
     env_set BOT_IMAGE "$namespace/bitcraze-bot:$version"
-    env_set ADMIN_IMAGE "$namespace/bitcraze-admin:$version"
     env_set IMAGE_VERSION "$version"
     write_templates
     dc config --quiet
@@ -954,16 +984,28 @@ update_project() {
     if ! dc run --rm --no-deps -T bitcraze-shop python -m scripts.migrate; then
         fail "Миграция не прошла. Боты остановлены, предыдущие настройки в $INSTALL_DIR/.env.previous. Проверьте БД перед возвратом старой версии."
     fi
-    dc up -d --no-deps --force-recreate --wait --wait-timeout 240 bitcraze-shop support-bot
-    dc up -d --no-deps --force-recreate --wait --wait-timeout 120 admin
-    # Apply updated document routes after the new backend is healthy.
-    render_nginx https
-    apply_nginx
+    recreate_bots
     local script
     script=$(readlink -f -- "${BASH_SOURCE[0]}")
     [[ $script == "$INSTALL_DIR/install.sh" ]] || install -m 700 "$script" "$INSTALL_DIR/install.sh"
-    setup_certificate_renewal
-    say 'Обновление завершено. Проверьте меню, вход и оплату.'
+    say 'Боты обновлены. Для обновления интерфейса админки используйте bitcraze update-admin.'
+}
+
+update_admin() {
+    local version namespace image previous
+    version=$(env_get IMAGE_VERSION)
+    valid_version "$version" || fail 'Не удалось определить текущую версию ботов.'
+    namespace=$(env_get IMAGE_NAMESPACE)
+    image="$namespace/bitcraze-admin:$version"
+    previous=$(env_get ADMIN_IMAGE)
+    docker --config "$INSTALL_DIR/.docker" pull "$image"
+    env_set ADMIN_IMAGE "$image"
+    if ! dc up -d --no-deps --wait --wait-timeout 120 admin; then
+        env_set ADMIN_IMAGE "$previous"
+        dc up -d --no-deps --wait --wait-timeout 120 admin || fail 'Образ админки восстановлен в настройках, но контейнер не запустился.'
+        fail 'Обновление админки не прошло. Предыдущий образ запущен.'
+    fi
+    say 'Админка обновлена.'
 }
 
 telegram_mode() {
@@ -976,7 +1018,7 @@ telegram_mode() {
     backup
     env_set TELEGRAM_UPDATES_MODE "$mode"
     env_set SUPPORT_BOT_MODE "$mode"
-    dc up -d --no-deps --force-recreate --wait --wait-timeout 240 bitcraze-shop support-bot
+    recreate_bots
     # Refresh the admin proxy upstream after backend recreation.
     dc up -d --no-deps --force-recreate --wait --wait-timeout 120 admin
     say "Telegram transport: $mode. BOT_MODE=production. Pending updates are preserved."
@@ -996,7 +1038,10 @@ main() {
     case "$action" in
         install) install_project ;;
         update) update_project ;;
-        start) dc up -d --wait --wait-timeout 240 ;;
+        update-admin) update_admin ;;
+        start)
+            dc up -d --wait --wait-timeout 240 bitcraze-shop
+            dc up -d --wait --wait-timeout 240 support-bot admin ;;
         stop) dc stop -t 30 ;;
         status) dc ps ;;
         logs) dc logs -f --tail 100 bitcraze-shop support-bot admin ;;
@@ -1004,7 +1049,7 @@ main() {
         login) registry_login ;;
         renew-certificates) renew_certificates ;;
         telegram-mode) telegram_mode "${2:-}" ;;
-        *) fail 'Команды: install, update, start, stop, status, logs, backup, login, renew-certificates.' ;;
+        *) fail 'Команды: install, update, update-admin, start, stop, status, logs, backup, login, renew-certificates, telegram-mode.' ;;
     esac
 }
 
